@@ -5,6 +5,8 @@ and **IBM App Connect Enterprise (ACE)**, plus a self-contained chatbot stack th
 consumes it. Each top-level folder is its own deliverable — own entry point, own
 `requirements.txt`, deployable as a separate app/service.
 
+See the [modernization and rollout guide](MODERNIZATION.md) for side-by-side dashboards, model validation, launcher logs and rollback.
+
 ## Components
 
 | Folder | What it is | Detailed docs |
@@ -13,6 +15,7 @@ consumes it. Each top-level folder is its own deliverable — own entry point, o
 | **[`agent/`](agent/README.md)** | Chatbot agent backend — FastAPI + LangGraph (OpenAI) on `:8002`, talks to an MCP server over Streamable HTTP. | [`agent/README.md`](agent/README.md), [`agent/AGENTIC_AI.md`](agent/AGENTIC_AI.md) |
 | **[`frontend/`](frontend/README.md)** | Chatbot UI — Streamlit (`:8003`), MCP-server-agnostic. | [`frontend/README.md`](frontend/README.md) |
 | **[`dashboard/`](dashboard/README.md)** | Log analytics dashboard (`:8004`) — one tab per MCP server. | [`dashboard/README.md`](dashboard/README.md) |
+| [`dashboard_v2/`](dashboard_v2/) | Separate question timeline on port 8005. Uses the existing dashboard environment and shared MCP logs. |
 | `scripts/` | PowerShell launchers (`start-all.ps1`, `start-streamlit.ps1`, `stop-all.ps1`) and ops tooling. Each `-Skip*` switch isolates a tier; no switches brings up the whole stack. | — |
 | `resources/` | Shared CSV manifests (`qmgr_dump`, `node_config`, `node_dump`, `cert_dump`) consumed by the MCP server. Replaced by scheduled extract jobs. | — |
 
@@ -34,7 +37,7 @@ python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r mqacemcpserver\requirements.txt
 
-# bring up MCP server (:8010) + chat backend (:8002) + Streamlit UI (:8003) + dashboard (:8004)
+# bring up MCP server (:8010) + chat backend (:8002) + Streamlit UI (:8003) + dashboards (:8004 and :8005)
 .\scripts\start-all.ps1
 # stop everything
 .\scripts\stop-all.ps1

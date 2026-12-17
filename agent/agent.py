@@ -12,7 +12,7 @@ from pathlib import Path
 
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.memory import MemorySaver
-from langgraph.prebuilt import create_react_agent
+from langchain.agents import create_agent
 
 log = logging.getLogger("chatbot.agent")
 
@@ -158,6 +158,12 @@ def _build_llm():
 
         model_name = os.getenv("OPENAI_MODEL", "gpt-5.5")
         log.info("LLM provider=openai model=%s", model_name)
+        if model_name.startswith("gpt-6") and ("astra" in model_name or "sol" in model_name):
+            return ChatOpenAI(
+                model=model_name, streaming=True, use_responses_api=True,
+                reasoning={"effort": os.getenv("OPENAI_REASONING_EFFORT", "medium")},
+                store=False, include=["reasoning.encrypted_content"],
+            )
         return ChatOpenAI(model=model_name, temperature=0, streaming=True)
 
     if provider in ("gemini", "google"):
@@ -211,11 +217,11 @@ def build_agent(
     )
 
     checkpointer = MemorySaver()
-    agent = create_react_agent(
+    agent = create_agent(
         model=llm,
         tools=tools,
         checkpointer=checkpointer,
-        prompt=system_prompt,
+        system_prompt=system_prompt,
     )
     log.info(
         "Agent built with provider=%s, tools=%d, scope=%s, prompt=%s",

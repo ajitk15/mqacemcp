@@ -21,6 +21,9 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
+import time
+import uuid
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 
 import mcp_client
@@ -351,7 +354,10 @@ async def reset(req: ResetRequest) -> JSONResponse:
     checkpointer = _state.get("checkpointer")
     if checkpointer is None:
         raise HTTPException(503, "Backend not initialised")
-    # MemorySaver stores per-thread state in an in-memory dict. Drop it.
+    if hasattr(checkpointer, "adelete_thread"):
+        await checkpointer.adelete_thread(req.thread_id)
+        return JSONResponse({"status": "ok", "thread_id": req.thread_id})
+    # Compatibility with older in-memory checkpointers.
     storage = getattr(checkpointer, "storage", None)
     if isinstance(storage, dict):
         # Keys are (thread_id, checkpoint_ns) tuples in recent LangGraph;
@@ -371,6 +377,9 @@ async def chat_stream(req: ChatRequest) -> StreamingResponse:
     if agent is None:
         raise HTTPException(503, "Backend not initialised")
     if not _state.get("tools"):
+        if os.getenv("MQ_TRACE_DB"):
+            from mq_trace import record
+            record(req.question_id, "MCP unavailable", outcome="error")
         # No tools means the MCP server is unreachable. Running the agent here
         # would produce the system prompt's out-of-scope refusal, which blames
         # the user's question for what is actually an outage. Say so instead.
@@ -419,8 +428,37 @@ async def _unavailable() -> AsyncIterator[bytes]:
     yield _sse(DoneEvent())
 
 
+class Timings(BaseCallbackHandler):
+    run_inline = True
+
+    def __init__(self, question):
+        self.question = question
+        self.starts = {}
+
+    def on_chat_model_start(self, *args, run_id, **kwargs):
+        self.starts[run_id] = time.monotonic()
+
+    def on_llm_end(self, *args, run_id, **kwargs):
+        self.finish(run_id, "ok")
+
+    def on_llm_error(self, *args, run_id, **kwargs):
+        self.finish(run_id, "error")
+
+    def finish(self, run_id, status):
+        from mq_trace import record
+        started = self.starts.pop(run_id, None)
+        if started is not None:
+            record(self.question, "model", round((time.monotonic() - started) * 1000), status)
+
+
 async def _run(agent: Any, req: ChatRequest) -> AsyncIterator[bytes]:
     config = {"configurable": {"thread_id": req.thread_id}}
+    trace_token = None
+    if os.getenv("MQ_TRACE_DB"):
+        question = req.question_id or uuid.uuid4().hex
+        config["callbacks"] = [Timings(question)]
+        trace_token = mcp_client.question_id.set(question)
+
     inputs = {"messages": [HumanMessage(content=req.message)]}
 
     final_text_chunks: list[str] = []
@@ -467,10 +505,16 @@ async def _run(agent: Any, req: ChatRequest) -> AsyncIterator[bytes]:
     except asyncio.CancelledError:
         raise
     except Exception as err:  # noqa: BLE001
+        if os.getenv("MQ_TRACE_DB"):
+            from mq_trace import record
+            record(question, "agent", outcome="error")
         log.exception("Chat stream failed: %s", err)
         yield _sse(ErrorEvent(message=f"Backend error: {err.__class__.__name__}"))
         yield _sse(DoneEvent())
         return
+    finally:
+        if trace_token is not None:
+            mcp_client.question_id.reset(trace_token)
 
     # Emit a `final` event so the UI can finalise rendering. The narrative
     # itself was already streamed via token events; this is a structural cue.

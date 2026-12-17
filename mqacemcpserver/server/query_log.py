@@ -156,6 +156,16 @@ def _build_record(
     endpoints: list[str],
 ) -> dict:
     elapsed_ms = int((time.perf_counter() - started) * 1000)
+    # Emit only a correlation link outside the existing query log.
+    import os
+    if os.getenv("MQ_TRACE_DB"):
+        try:
+            from mcp.server.lowlevel.server import request_ctx
+            from mq_trace import record
+            headers = request_ctx.get().request.headers
+            record(headers.get("x-mq-question"), "tool", request=request_id)
+        except Exception:
+            pass  # Telemetry must never interfere with query logging.
     response_bytes: int | None = None
     if isinstance(result, (str, bytes, bytearray)):
         response_bytes = len(result)

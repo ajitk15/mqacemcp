@@ -1,14 +1,14 @@
-<#
+﻿<#
 .SYNOPSIS
     Starts the local processes for the full MQ+ACE stack on one machine.
 
 .DESCRIPTION
-    Opens one new PowerShell window per service so each has its own visible log
-    stream:
+    Starts hidden services with rotating logs in logs/startup:
       1. MCP server   (mqacemcpserver\mqacemcpserver.py, Streamable HTTP on :8010)
       2. Agent (agent\app.py, FastAPI on :8002)
       3. Streamlit UI (frontend\app.py, on :8003)
       4. Dashboard    (dashboard\dashboard_server.py, on :8004)
+      5. Dashboard V2 (dashboard_v2\app.py, on :8005)
 
     The MCP server reads its OWN mqacemcpserver\.env (MCP_PORT=8010).
     There is no repo-root .env. The backend connects to it by default; users can
@@ -24,13 +24,13 @@
     repo-root .venv is created. Pass -Setup to create any missing venvs and
     `pip install -r` each component's requirements before launching.
 
-    PIDs of spawned windows are written to scripts\.pids so stop-all.ps1 can
+    Worker control records are saved in scripts/.services so stop-all.ps1 can
     clean them up.
 
 .PARAMETER Setup
     Seed each module's .env from its .env.example (asks for confirmation first;
     never overwrites an existing .env), then create any missing venvs and install
-    each (non-skipped) component's requirements.txt before starting. Safe to
+    each (non-skipped) component's requirements.lock before starting. Safe to
     re-run. For the agent it also installs the LLM provider chosen via -Llm (or
     prompted for interactively) and records LLM_PROVIDER in agent\.env.
 
@@ -79,6 +79,8 @@ param(
     [switch]$SkipBackend,
     [switch]$SkipFrontend,
     [switch]$SkipDashboard,
+    [switch]$SkipDashboardV2,
+    [switch]$SkipDashboardV1,
     [switch]$CheckOnly,
     [switch]$Yes,
     [int]$Port = 8003
@@ -91,18 +93,18 @@ $RepoRoot     = Split-Path -Parent $PSScriptRoot
 # The MCP server reads its own .env for MCP_PORT (mqacemcpserver\.env, :8010).
 $McpDir       = Join-Path $RepoRoot "mqacemcpserver"
 $McpEntry     = Join-Path $McpDir "mqacemcpserver.py"
-$McpReqs      = Join-Path $McpDir "requirements.txt"
+$McpReqs      = Join-Path $McpDir "requirements.lock"
 $BackendDir   = Join-Path $RepoRoot "agent"
 $FrontendDir  = Join-Path $RepoRoot "frontend"
 $DashboardDir = Join-Path $RepoRoot "dashboard"
 # The MCP server has its OWN module-level venv (no repo-root .venv is created).
 $McpVenvPy    = Join-Path $McpDir ".venv\Scripts\python.exe"
-$PidFile      = Join-Path $PSScriptRoot ".pids"
 
-function Write-Step($msg)  { Write-Host "==> $msg" -ForegroundColor Cyan }
-function Write-Ok($msg)    { Write-Host "  OK  $msg" -ForegroundColor Green }
+
+function Write-Step($msg)  { if (-not ($Setup -or $CheckOnly)) { return }; Write-Host "==> $msg" -ForegroundColor Cyan }
+function Write-Ok($msg)    { if (-not ($Setup -or $CheckOnly)) { return }; Write-Host "  OK  $msg" -ForegroundColor Green }
 function Write-Bad($msg)   { Write-Host "  !!  $msg" -ForegroundColor Red }
-function Write-Note($msg)  { Write-Host "      $msg" -ForegroundColor DarkGray }
+function Write-Note($msg)  { if (-not ($Setup -or $CheckOnly)) { return }; Write-Host "      $msg" -ForegroundColor DarkGray }
 
 # Read a KEY=value from a .env file so the endpoint output reflects the actual
 # ports/scheme the services bind (they read these same vars at runtime).
@@ -203,10 +205,10 @@ function Get-LlmProvider {
 # Map a provider to the requirements files the agent venv needs (base + overlay).
 function Get-AgentReqFiles {
     param([string]$Provider)
-    $base = Join-Path $BackendDir "requirements.txt"
+    $base = Join-Path $BackendDir "requirements.lock"
     switch ($Provider) {
-        "gemini" { return @($base, (Join-Path $BackendDir "requirements-gemini.txt")) }
-        "claude" { return @($base, (Join-Path $BackendDir "requirements-claude.txt")) }
+        "gemini" { return @($base, (Join-Path $BackendDir "requirements-gemini.lock")) }
+        "claude" { return @($base, (Join-Path $BackendDir "requirements-claude.lock")) }
         default  { return @($base) }   # openai lives in the base requirements
     }
 }
@@ -269,7 +271,7 @@ if ($Setup) {
     if (-not $SkipMcp)       { $envModules += @{ Label = "mcp";       Dir = $McpDir } }
     if (-not $SkipBackend)   { $envModules += @{ Label = "agent";     Dir = $BackendDir } }
     if (-not $SkipFrontend)  { $envModules += @{ Label = "frontend";  Dir = $FrontendDir } }
-    if (-not $SkipDashboard) { $envModules += @{ Label = "dashboard"; Dir = $DashboardDir } }
+    if (-not $SkipDashboard -and (-not $SkipDashboardV1 -or -not $SkipDashboardV2)) { $envModules += @{ Label = "dashboard"; Dir = $DashboardDir } }
     Initialize-EnvFiles -Modules $envModules -AssumeYes:$Yes
     Write-Host ""
 
@@ -285,8 +287,8 @@ if ($Setup) {
         Set-EnvValue -File $BackendEnv -Key "LLM_PROVIDER" -Value $provider
         Write-Note "Remember to set the matching API key in agent\.env (OPENAI_API_KEY / GOOGLE_API_KEY / ANTHROPIC_API_KEY)."
     }
-    if (-not $SkipFrontend)  { Initialize-Venv -Label "frontend"  -VenvDir $FrontendDir  -ReqFiles (Join-Path $FrontendDir "requirements.txt") }
-    if (-not $SkipDashboard) { Initialize-Venv -Label "dashboard" -VenvDir $DashboardDir -ReqFiles (Join-Path $DashboardDir "requirements.txt") }
+    if (-not $SkipFrontend)  { Initialize-Venv -Label "frontend"  -VenvDir $FrontendDir  -ReqFiles (Join-Path $FrontendDir "requirements.lock") }
+    if (-not $SkipDashboard -and (-not $SkipDashboardV1 -or -not $SkipDashboardV2)) { Initialize-Venv -Label "dashboard" -VenvDir $DashboardDir -ReqFiles (Join-Path $DashboardDir "requirements.lock") }
     Write-Host ""
 }
 
@@ -339,7 +341,7 @@ if (-not $SkipFrontend) {
     } else { Write-Ok "frontend .env present" }
 }
 
-if (-not $SkipDashboard) {
+if (-not $SkipDashboard -and (-not $SkipDashboardV1 -or -not $SkipDashboardV2)) {
     Write-Step "Checking dashboard prerequisites"
     if (-not (Test-Path (Join-Path $DashboardDir ".venv\Scripts\python.exe"))) {
         $problems += "Missing dashboard venv. Fix: .\scripts\start-all.ps1 -Setup"
@@ -365,158 +367,11 @@ if ($CheckOnly) {
 
 # ---------------------------------------------------------------------------
 # Launch
-# ---------------------------------------------------------------------------
-$pids = @()
-
-# Poll a health endpoint until it answers, instead of guessing with a fixed
-# sleep. A slow TLS bind used to let the next tier start against a dead port.
-# Never fatal: the backend retries its MCP connection on its own, so a timeout
-# here is a warning, not a reason to abort the launch.
-function Wait-HttpReady {
-    param(
-        [string]$Url,
-        [string]$Label,
-        [int]$TimeoutSec = 45
-    )
-    Write-Note "waiting for $Label at $Url"
-    $deadline = (Get-Date).AddSeconds($TimeoutSec)
-    # PowerShell 7 has -SkipCertificateCheck; 5.1 needs the global callback
-    # (the endpoints use a self-signed cert).
-    $ps7 = $PSVersionTable.PSVersion.Major -ge 6
-    $oldCallback = $null
-    if (-not $ps7) {
-        $oldCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
-        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
-    }
-    try {
-        while ((Get-Date) -lt $deadline) {
-            try {
-                if ($ps7) {
-                    $r = Invoke-WebRequest -Uri $Url -TimeoutSec 5 -SkipCertificateCheck -UseBasicParsing
-                } else {
-                    $r = Invoke-WebRequest -Uri $Url -TimeoutSec 5 -UseBasicParsing
-                }
-                if ($r.StatusCode -ge 200 -and $r.StatusCode -lt 300) {
-                    Write-Ok "$Label is ready"
-                    return $true
-                }
-            } catch {
-                Start-Sleep -Seconds 1
-            }
-        }
-    } finally {
-        if (-not $ps7) {
-            [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $oldCallback
-        }
-    }
-    Write-Bad "$Label did not respond within ${TimeoutSec}s - continuing anyway."
-    Write-Note "check its window for errors; the backend will keep retrying the MCP connection."
-    return $false
-}
-
-function Start-Service-Window {
-    param([string]$Title, [string]$WorkingDirectory, [string]$Command)
-    Write-Step "Starting $Title"
-    Write-Note "cwd: $WorkingDirectory"
-    Write-Note "cmd: $Command"
-    $script = "`$Host.UI.RawUI.WindowTitle = '$Title'; $Command"
-    $proc = Start-Process -FilePath "powershell.exe" `
-        -ArgumentList @("-NoExit", "-NoLogo", "-Command", $script) `
-        -WorkingDirectory $WorkingDirectory `
-        -PassThru
-    Write-Ok "$Title PID=$($proc.Id)"
-    return $proc.Id
-}
-
-if (-not $SkipMcp) {
-    # The MCP build resolves its own .env via __file__; cwd is the repo root so
-    # the shared resources/ and the relative entry path resolve.
-    $entryRel = $McpEntry.Substring($RepoRoot.Length).TrimStart('\')
-    # cwd stays at the repo root (shared resources/ resolve); use the MCP module venv.
-    $cmd = "`$env:MCP_TRANSPORT='$McpTransport'; .\mqacemcpserver\.venv\Scripts\python.exe `"$entryRel`""
-    $pids += Start-Service-Window -Title "MCP Server (:$McpPort $McpTransport)" `
-        -WorkingDirectory $RepoRoot -Command $cmd
-    # Block until the MCP server actually serves /healthz — the backend loads
-    # its tool list once at startup, so connecting too early left it with none.
-    Wait-HttpReady -Url "${McpScheme}://localhost:$McpPort/healthz" -Label "MCP server" | Out-Null
-}
-
-if (-not $SkipBackend) {
-    $cmd = ".\.venv\Scripts\python.exe app.py"
-    $pids += Start-Service-Window -Title "Agent (FastAPI :$BackendPort)" `
-        -WorkingDirectory $BackendDir -Command $cmd
-    # The frontend reads /api/health on first paint; wait for it to exist.
-    Wait-HttpReady -Url "http://localhost:$BackendPort/api/health" -Label "Agent backend" | Out-Null
-}
-
-if (-not $SkipFrontend) {
-    $cmd = ".\.venv\Scripts\python.exe -m streamlit run app.py --server.port $Port"
-    $pids += Start-Service-Window -Title "Streamlit UI (:$Port)" `
-        -WorkingDirectory $FrontendDir -Command $cmd
-    Start-Sleep -Seconds 3  # settle before the dashboard window opens
-}
-
-if (-not $SkipDashboard) {
-    # Run from repo root so relative paths (e.g. TLS certs/cert.pem, resources)
-    # resolve the same way they do for the MCP server. Imports use __file__.
-    #
-    # The dashboard renders one tab for the MCP build. We hand it the build's log
-    # dir via MCP_DASHBOARD_SERVERS_JSON; it reads that directory directly, so the
-    # tab shows the build's logs regardless of whether the server is running.
-    #
-    # dashboard_server.py is self-contained: it loads its OWN dashboard\.env, but
-    # process env wins. We inject the config below (inherited by the spawned
-    # window) so the dashboard matches the MCP build — including TLS, so its
-    # scheme lines up with $DashScheme. Setting the JSON via the parent
-    # environment (rather than inlining it) avoids Start-Process quote mangling.
-    $dashServers = @(
-        @{ name = "mqacemcpserver (:$McpPort)"; key = "single"; log_dir = "$McpLogDir" }
-    )
-    $env:MCP_DASHBOARD_PORT        = $DashPort
-    $env:MCP_DASHBOARD_SERVERS_JSON = ($dashServers | ConvertTo-Json -Compress -Depth 5)
-    # Auto-refresh each dashboard page every N seconds (0 disables).
-    $env:MCP_DASHBOARD_REFRESH_SECONDS = "60"
-    # Mirror the MCP build's TLS so the dashboard serves the same scheme. When the
-    # build has no TLS, clear any inherited values so it falls back to plain HTTP.
-    if ($McpTlsCert -and $McpTlsKey) {
-        $env:MCP_TLS_CERT = $McpTlsCert
-        $env:MCP_TLS_KEY  = $McpTlsKey
-    } else {
-        Remove-Item Env:MCP_TLS_CERT -ErrorAction SilentlyContinue
-        Remove-Item Env:MCP_TLS_KEY  -ErrorAction SilentlyContinue
-    }
-    $cmd = ".\dashboard\.venv\Scripts\python.exe dashboard\dashboard_server.py"
-    $pids += Start-Service-Window -Title "Dashboard (:$DashPort)" `
-        -WorkingDirectory $RepoRoot -Command $cmd
-}
-
-# Persist PIDs so stop-all.ps1 can find them.
-$pids | Out-File -FilePath $PidFile -Encoding ascii
-
-Write-Host ""
-Write-Ok "All requested services launched."
-Write-Host ""
-Write-Host "Endpoints" -ForegroundColor White
-if (-not $SkipMcp) {
-    Write-Host "  MCP server (:$McpPort)" -ForegroundColor Cyan
-    Write-Host "    Endpoint   : ${McpScheme}://localhost:$McpPort$McpPath"   -ForegroundColor Gray
-    Write-Host "    Health     : ${McpScheme}://localhost:$McpPort/healthz"  -ForegroundColor Gray
-}
-if (-not $SkipBackend) {
-    Write-Host "  Agent (:$BackendPort)" -ForegroundColor Cyan
-    Write-Host "    Health     : http://localhost:$BackendPort/api/health"      -ForegroundColor Gray
-    Write-Host "    Chat stream: http://localhost:$BackendPort/api/chat/stream" -ForegroundColor Gray
-    Write-Host "    Chat reset : http://localhost:$BackendPort/api/chat/reset"  -ForegroundColor Gray
-}
-if (-not $SkipFrontend) {
-    Write-Host "  Streamlit UI (:$Port)" -ForegroundColor Cyan
-    Write-Host "    UI         : http://localhost:$Port"                -ForegroundColor Gray
-    Write-Host "    Health     : http://localhost:$Port/_stcore/health" -ForegroundColor Gray
-}
-if (-not $SkipDashboard) {
-    Write-Host "  Dashboard (:$DashPort)" -ForegroundColor Cyan
-    Write-Host "    Dashboard  : ${DashScheme}://localhost:$DashPort/dashboard" -ForegroundColor Gray
-    Write-Host "    Health     : ${DashScheme}://localhost:$DashPort/healthz"   -ForegroundColor Gray
-}
-Write-Host ""
-Write-Host "  To stop everything, run:  .\scripts\stop-all.ps1" -ForegroundColor DarkGray
+$options = @("start", "--port", "$Port")
+if ($SkipMcp) { $options += @("--skip","mcp") }
+if ($SkipBackend) { $options += @("--skip","agent") }
+if ($SkipFrontend) { $options += @("--skip","frontend") }
+if ($SkipDashboard -or $SkipDashboardV1) { $options += @("--skip","dashboard") }
+if ($SkipDashboard -or $SkipDashboardV2) { $options += @("--skip","dashboard_v2") }
+& python (Join-Path $PSScriptRoot "stack.py") @options
+exit $LASTEXITCODE

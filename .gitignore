@@ -29,3 +29,5 @@ custom-logs/
 
 # Runtime artifacts
 scripts/.pids
+
+scripts/.services/

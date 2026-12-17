@@ -94,6 +94,34 @@ def reset_thread(thread_id: str) -> bool:
 
 
 def stream_chat(message: str, thread_id: str) -> Iterator[Dict[str, Any]]:
+    import time
+    import uuid
+    import os
+    if not os.getenv("MQ_TRACE_DB"):
+        yield from _events(message, thread_id)
+        return
+    from mq_trace import record
+    q = uuid.uuid4().hex
+    start = time.monotonic()
+    record(q, "submit")
+    first = True
+    failed = False
+    for event in _events(message, thread_id, q):
+        kind = event.get("kind")
+        failed |= kind == "error"
+        elapsed = round((time.monotonic() - start) * 1000)
+        if first and kind == "token" and event.get("text"):
+            record(q, "first text", elapsed)
+            first = False
+        if kind == "done":
+            record(q, "complete", elapsed, "error" if failed else "ok")
+            yield event
+            return
+        yield event
+    record(q, "complete", round((time.monotonic() - start) * 1000), "interrupted")
+
+
+def _events(message, thread_id, question=None):
     """Yield decoded SSE event dicts from the backend.
 
     Each yielded dict has a `kind` field: token | tool_call | tool_result |
@@ -101,6 +129,8 @@ def stream_chat(message: str, thread_id: str) -> Iterator[Dict[str, Any]]:
     callers can rely on the done sentinel to terminate.
     """
     payload = {"message": message, "thread_id": thread_id}
+    if question:
+        payload["question_id"] = question
     try:
         with httpx.Client(timeout=_STREAM_TIMEOUT) as client:
             with client.stream(

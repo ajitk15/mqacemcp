@@ -19,7 +19,18 @@ import httpx
 from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 
-from mcp.shared._httpx_utils import MCP_DEFAULT_SSE_READ_TIMEOUT, MCP_DEFAULT_TIMEOUT
+from contextvars import ContextVar
+
+question_id = ContextVar("question_id", default=None)
+MCP_DEFAULT_TIMEOUT = 30.0
+MCP_DEFAULT_SSE_READ_TIMEOUT = 300.0
+
+
+async def trace_tool(request, handler):
+    if question_id.get():
+        request = request.override(headers={"X-MQ-Question": question_id.get()})
+    return await handler(request)
+
 
 log = logging.getLogger("chatbot.mcp")
 
@@ -192,7 +203,7 @@ def build_client(
             server_cfg["httpx_client_factory"] = _make_pinned_factory(ca_path)
 
     log.info("Connecting to MCP server at %s", url)
-    return MultiServerMCPClient({_server_name(): server_cfg})
+    return MultiServerMCPClient({_server_name(): server_cfg}, tool_interceptors=[trace_tool])
 
 
 async def load_tools(

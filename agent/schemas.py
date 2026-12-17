@@ -26,6 +26,7 @@ class Block(BaseModel):
 
 
 class ChatRequest(BaseModel):
+    question_id: str | None = Field(None, pattern="^[0-9a-f]{32}$")
     message: str
     thread_id: str = Field(..., description="Frontend-owned session id")
 

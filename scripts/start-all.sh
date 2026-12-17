@@ -2,8 +2,8 @@
 #
 # start-all.sh — start the full MQ+ACE stack on one RHEL/Linux host.
 #
-# Launches each service in the background with nohup, redirecting its output to
-# scripts/.logs/<service>.log and recording PIDs in scripts/.pids so
+# Launches each service in the background with rotating logs in
+# logs/startup and control records in scripts/.services so
 # stop-all.sh can terminate them.
 #
 # Startup order (each component reads its own .env from its own directory):
@@ -12,12 +12,13 @@
 #   2. Chat backend (agent/app.py, FastAPI on :8002)
 #   3. Streamlit UI (frontend/app.py, on :8003)
 #   4. Dashboard    (dashboard/dashboard_server.py, on :8004)
+#   5. Dashboard V2 (dashboard_v2/app.py, on :8005)
 #
 # The MCP server reads its own mqacemcpserver/.env (:8010). There is no
 # repo-root .env. The backend connects to it by default; users can point at a
 # custom server from the Streamlit sidebar.
 #
-# Each component is self-contained with its own .env and requirements.txt and
+# Each component is self-contained with its own .env and requirements.lock and
 # its own module-level .venv (mqacemcpserver/.venv, agent/.venv, frontend/.venv,
 # dashboard/.venv). No repo-root .venv is created. Pass --setup to create
 # missing venvs and pip install each component's requirements before launching.
@@ -43,6 +44,8 @@ SKIP_MCP=0
 SKIP_BACKEND=0
 SKIP_FRONTEND=0
 SKIP_DASHBOARD=0
+SKIP_V1=0
+SKIP_V2=0
 CHECK_ONLY=0
 PORT=8003
 LLM=""
@@ -54,6 +57,8 @@ while [[ $# -gt 0 ]]; do
         --skip-mcp)        SKIP_MCP=1 ;;
         --skip-backend)    SKIP_BACKEND=1 ;;
         --skip-frontend)   SKIP_FRONTEND=1 ;;
+        --skip-dashboard-v1) SKIP_V1=1 ;;
+        --skip-dashboard-v2) SKIP_V2=1 ;;
         --skip-dashboard)  SKIP_DASHBOARD=1 ;;
         --check-only)      CHECK_ONLY=1 ;;
         --port)            PORT="$2"; shift ;;
@@ -74,7 +79,7 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 MCP_DIR="$REPO_ROOT/mqacemcpserver"
 MCP_ENTRY="$MCP_DIR/mqacemcpserver.py"
 MCP_ENV="$MCP_DIR/.env"
-MCP_REQS="$MCP_DIR/requirements.txt"
+MCP_REQS="$MCP_DIR/requirements.lock"
 BACKEND_DIR="$REPO_ROOT/agent"
 BACKEND_ENV="$BACKEND_DIR/.env"
 FRONTEND_DIR="$REPO_ROOT/frontend"
@@ -83,8 +88,7 @@ DASHBOARD_DIR="$REPO_ROOT/dashboard"
 DASHBOARD_ENV="$DASHBOARD_DIR/.env"
 # The MCP server has its OWN module-level venv (no repo-root .venv is created).
 MCP_VENV_PY="$MCP_DIR/.venv/bin/python"
-PID_FILE="$SCRIPT_DIR/.pids"
-LOG_DIR="$SCRIPT_DIR/.logs"
+
 
 step() { printf '\033[36m==> %s\033[0m\n' "$1"; }
 ok()   { printf '\033[32m  OK  %s\033[0m\n' "$1"; }
@@ -172,10 +176,10 @@ prompt_llm() {
 
 # agent_req_files — echo the base + provider-overlay requirements for $LLM.
 agent_req_files() {
-    local base="$BACKEND_DIR/requirements.txt"
+    local base="$BACKEND_DIR/requirements.lock"
     case "$LLM" in
-        gemini) echo "$base $BACKEND_DIR/requirements-gemini.txt" ;;
-        claude) echo "$base $BACKEND_DIR/requirements-claude.txt" ;;
+        gemini) echo "$base $BACKEND_DIR/requirements-gemini.lock" ;;
+        claude) echo "$base $BACKEND_DIR/requirements-claude.lock" ;;
         *)      echo "$base" ;;   # openai lives in the base requirements
     esac
 }
@@ -239,12 +243,17 @@ if [[ $DO_SETUP -eq 1 ]]; then
         set_env_value "$BACKEND_ENV" "LLM_PROVIDER" "$LLM"
         note "Remember to set the matching API key in agent/.env (OPENAI_API_KEY / GOOGLE_API_KEY / ANTHROPIC_API_KEY)."
     fi
-    [[ $SKIP_FRONTEND -eq 0 ]]  && init_venv "frontend"  "$FRONTEND_DIR"  "$FRONTEND_DIR/requirements.txt"
-    [[ $SKIP_DASHBOARD -eq 0 ]] && init_venv "dashboard" "$DASHBOARD_DIR" "$DASHBOARD_DIR/requirements.txt"
+    [[ $SKIP_FRONTEND -eq 0 ]]  && init_venv "frontend"  "$FRONTEND_DIR"  "$FRONTEND_DIR/requirements.lock"
+    [[ $SKIP_DASHBOARD -eq 0 ]] && init_venv "dashboard" "$DASHBOARD_DIR" "$DASHBOARD_DIR/requirements.lock"
     echo
 fi
 
 # --- pre-flight ------------------------------------------------------------
+if (( ! DO_SETUP && ! CHECK_ONLY )); then
+    step() { :; }
+    ok() { :; }
+    note() { :; }
+fi
 problems=()
 
 if [[ $SKIP_MCP -eq 0 ]]; then
@@ -288,91 +297,10 @@ if [[ $CHECK_ONLY -eq 1 ]]; then
     exit 0
 fi
 
-# --- launch ----------------------------------------------------------------
-mkdir -p "$LOG_DIR"
-: > "$PID_FILE"
-
-# start_service <title> <workdir> <logname> <command...>
-start_service() {
-    local title="$1" workdir="$2" logname="$3"; shift 3
-    step "Starting $title"
-    note "cwd: $workdir"
-    note "log: $LOG_DIR/$logname.log"
-    ( cd "$workdir" && nohup "$@" >"$LOG_DIR/$logname.log" 2>&1 & echo $! >>"$PID_FILE" )
-    ok "$title started (PID $(tail -n1 "$PID_FILE"))"
-}
-
-# 1. MCP server (reads mqacemcpserver/.env via __file__ -> :8010)
-if [[ $SKIP_MCP -eq 0 ]]; then
-    ( cd "$REPO_ROOT" && MCP_TRANSPORT="$MCP_TRANSPORT_V" nohup "$MCP_VENV_PY" "$MCP_ENTRY" >"$LOG_DIR/mcp.log" 2>&1 & echo $! >>"$PID_FILE" )
-    ok "MCP Server (:$MCP_PORT $MCP_TRANSPORT_V) started (PID $(tail -n1 "$PID_FILE"))"
-    sleep 3  # let the MCP server bind before the backend connects
-fi
-
-# 2. Chat backend
-if [[ $SKIP_BACKEND -eq 0 ]]; then
-    start_service "Agent (FastAPI :$BACKEND_PORT_V)" "$BACKEND_DIR" "agent" "$BACKEND_DIR/.venv/bin/python" app.py
-    sleep 3  # let the backend load tools before the frontend hits it
-fi
-
-# 3. Streamlit UI (frontend)
-if [[ $SKIP_FRONTEND -eq 0 ]]; then
-    start_service "Streamlit UI (:$PORT)" "$FRONTEND_DIR" "frontend" \
-        "$FRONTEND_DIR/.venv/bin/python" -m streamlit run app.py \
-        --server.port "$PORT" --server.address 0.0.0.0 --server.headless true
-    sleep 3  # settle before the dashboard starts
-fi
-
-# 4. Dashboard
-if [[ $SKIP_DASHBOARD -eq 0 ]]; then
-    # Render one tab for the MCP build: hand it the build's log dir via
-    # MCP_DASHBOARD_SERVERS_JSON. dashboard_server.py is self-contained (loads its
-    # own dashboard/.env), but process env wins — so we inject the config here,
-    # including TLS mirrored from the MCP build so the scheme matches DASH_SCHEME.
-    # Build the JSON with python so paths and quotes are escaped correctly.
-    DASH_SERVERS_JSON="$("$PYTHON_BIN" -c 'import json,sys; print(json.dumps([{"name":sys.argv[1],"key":"single","log_dir":sys.argv[2]}]))' \
-        "mqacemcpserver (:$MCP_PORT)" "$MCP_LOGDIR")"
-    dash_env=(
-        "MCP_DASHBOARD_PORT=$DASH_PORT_V"
-        "MCP_DASHBOARD_SERVERS_JSON=$DASH_SERVERS_JSON"
-        "MCP_DASHBOARD_REFRESH_SECONDS=60"
-    )
-    if [[ -n "$MCP_TLS_CERT_ABS" && -n "$MCP_TLS_KEY_ABS" ]]; then
-        dash_env+=("MCP_TLS_CERT=$MCP_TLS_CERT_ABS" "MCP_TLS_KEY=$MCP_TLS_KEY_ABS")
-    else
-        # No TLS on the build → clear any inherited values so it serves plain HTTP.
-        dash_env=(-u MCP_TLS_CERT -u MCP_TLS_KEY "${dash_env[@]}")
-    fi
-    start_service "Dashboard (:$DASH_PORT_V)" "$DASHBOARD_DIR" "dashboard" \
-        env "${dash_env[@]}" \
-        "$DASHBOARD_DIR/.venv/bin/python" dashboard_server.py
-fi
-
-echo
-ok "All requested services launched."
-echo
-echo "Endpoints"
-if [[ $SKIP_MCP -eq 0 ]]; then
-    echo "  MCP server (:$MCP_PORT)"
-    echo "    Endpoint   : $MCP_SCHEME://localhost:$MCP_PORT$MCP_PATH"
-    echo "    Health     : $MCP_SCHEME://localhost:$MCP_PORT/healthz"
-fi
-if [[ $SKIP_BACKEND -eq 0 ]]; then
-    echo "  Chat backend (:$BACKEND_PORT_V)"
-    echo "    Health     : http://localhost:$BACKEND_PORT_V/api/health"
-    echo "    Chat stream: http://localhost:$BACKEND_PORT_V/api/chat/stream"
-    echo "    Chat reset : http://localhost:$BACKEND_PORT_V/api/chat/reset"
-fi
-if [[ $SKIP_FRONTEND -eq 0 ]]; then
-    echo "  Streamlit UI (:$PORT)"
-    echo "    UI         : http://localhost:$PORT"
-    echo "    Health     : http://localhost:$PORT/_stcore/health"
-fi
-if [[ $SKIP_DASHBOARD -eq 0 ]]; then
-    echo "  Dashboard (:$DASH_PORT_V)"
-    echo "    Dashboard  : $DASH_SCHEME://localhost:$DASH_PORT_V/dashboard"
-    echo "    Health     : $DASH_SCHEME://localhost:$DASH_PORT_V/healthz"
-fi
-echo
-echo "  Logs    : $LOG_DIR/*.log"
-echo "  To stop : ./scripts/stop-all.sh"
+options=(start --port "$PORT")
+if ((SKIP_MCP)); then options+=(--skip mcp); fi
+if ((SKIP_BACKEND)); then options+=(--skip agent); fi
+if ((SKIP_FRONTEND)); then options+=(--skip frontend); fi
+if ((SKIP_DASHBOARD || SKIP_V1)); then options+=(--skip dashboard); fi
+if ((SKIP_DASHBOARD || SKIP_V2)); then options+=(--skip dashboard_v2); fi
+exec "$PYTHON_BIN" "$SCRIPT_DIR/stack.py" "${options[@]}"
